@@ -1,0 +1,150 @@
+# Builds the offline map of Greece as ONE file and publishes it on the
+# Releases page (tag "maps-greece"). The app downloads that file instead of
+# thousands of tiles from OpenFreeMap, whose rules allow only small offline
+# downloads (at most 3,000 tiles / 50 MB each).
+#
+# Data: OpenStreetMap, Greece extract from Geofabrik (download.geofabrik.de).
+# Tiles: made with Planetiler in the OpenMapTiles format, the same kind
+# OpenFreeMap serves, so every TrailMoto map style reads it.
+# Runs on the 2nd of every month, or by hand (Actions → Build Greece map → Run workflow).
+#
+# This workflow belongs in its own PUBLIC repository (jsiakoulis/trailmoto-maps),
+# not in the app's repository, which can stay private. See MAPS-SETUP.md.
+# Copies:
+#   1. GitHub Releases of this repository (tag maps-greece): always.
+#   2. Cloudflare R2: when the secrets R2_ACCOUNT_ID, R2_ACCESS_KEY_ID,
+#      R2_SECRET_ACCESS_KEY and R2_BUCKET are set.
+# The app tries the copies in the order listed on your Supabase server.
+name: Build Greece map
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 2 * *'
+
+permissions:
+  contents: write # to publish the map file on the Releases page
+
+jobs:
+  map:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Make room on the build machine
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /usr/share/swift \
+            /opt/hostedtoolcache/CodeQL /opt/hostedtoolcache/go /opt/hostedtoolcache/PyPy /usr/local/lib/node_modules \
+            /usr/local/share/powershell /usr/local/share/chromium /opt/microsoft /opt/google/chrome /usr/lib/firefox /usr/local/lib/android || true
+          docker image prune -af >/dev/null 2>&1 || true
+          df -h / | tail -1
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Get Planetiler and the pmtiles tool
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p work && cd work
+          curl -fsSL -o planetiler.jar https://github.com/onthegomap/planetiler/releases/latest/download/planetiler.jar
+          gh release download --repo protomaps/go-pmtiles --pattern '*Linux_x86_64.tar.gz' --output pmtiles.tgz
+          tar -xzf pmtiles.tgz pmtiles && chmod +x pmtiles
+          java -jar planetiler.jar --help >/dev/null 2>&1 || true
+
+      - name: Build the complete map (zoom 14, every track and path)
+        working-directory: work
+        run: |
+          java -Xmx12g -jar planetiler.jar \
+            --area=greece --download \
+            --output=greece.pmtiles --force \
+            --maxzoom=14 --render_maxzoom=14 \
+            --nodemap-type=sparsearray --storage=mmap
+          ls -la greece.pmtiles
+
+      - name: Make the light map (zoom 12)
+        working-directory: work
+        run: |
+          ./pmtiles extract greece.pmtiles greece-light.pmtiles --maxzoom=12
+          ./pmtiles show greece.pmtiles | head -20
+          ls -la *.pmtiles
+
+      - name: Check the sizes (a release file can be at most 2 GB)
+        working-directory: work
+        run: |
+          for f in greece.pmtiles greece-light.pmtiles; do
+            s=$(stat -c %s "$f")
+            echo "$f: $((s/1000000)) MB"
+            if [ "$s" -ge 2000000000 ]; then echo "::error::$f is over 2 GB, too big for a release file"; exit 1; fi
+            if [ "$s" -lt 20000000 ]; then echo "::error::$f is suspiciously small: the build failed"; exit 1; fi
+          done
+
+      - name: Write the manifest the app reads
+        working-directory: work
+        run: |
+          V=$(date -u +%Y-%m-%d)
+          C=$(stat -c %s greece.pmtiles)
+          L=$(stat -c %s greece-light.pmtiles)
+          cat > greece-maps.json <<EOF
+          {
+            "version": "$V",
+            "bounds": [19.3, 34.75, 29.7, 41.8],
+            "source": "OpenStreetMap contributors (ODbL), Geofabrik extract, Planetiler OpenMapTiles",
+            "files": {
+              "complete": { "name": "greece.pmtiles", "bytes": $C, "maxzoom": 14 },
+              "light": { "name": "greece-light.pmtiles", "bytes": $L, "maxzoom": 12 }
+            }
+          }
+          EOF
+          cat greece-maps.json
+
+      - name: Publish on the Releases page (tag maps-greece)
+        working-directory: work
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view maps-greece --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create maps-greece --repo "$GITHUB_REPOSITORY" --title "Greece offline map" --latest=false \
+              --notes "Offline map of Greece for TrailMoto, rebuilt every month. Map data © OpenStreetMap contributors (ODbL). The app downloads it from here."
+          fi
+          # map files first, the manifest last: the app only sees a new version when its files are there
+          gh release upload maps-greece greece.pmtiles greece-light.pmtiles --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload maps-greece greece-maps.json --repo "$GITHUB_REPOSITORY" --clobber
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/maps-greece/greece-maps.json"
+          PRIVATE=$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)
+          {
+            echo "## Greece map published"
+            echo ""
+            echo "- Complete: $(( $(stat -c %s greece.pmtiles) / 1000000 )) MB · Light: $(( $(stat -c %s greece-light.pmtiles) / 1000000 )) MB"
+            echo "- Manifest: $URL"
+            if [ "$PRIVATE" = "true" ]; then
+              echo ""
+              echo "⚠️ **This repository is private, so phones cannot download the map file.** Make it public (Settings → General → Danger Zone → Change visibility) or the app's Offline maps will say the map file is not available."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PRIVATE" = "true" ]; then echo "::warning::Repository is private: phones cannot download the map file"; fi
+
+      - name: Copy to Cloudflare R2 (if set up)
+        working-directory: work
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          if [ -z "$R2_ACCOUNT_ID" ] || [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$R2_BUCKET" ]; then
+            echo "Cloudflare R2 is not set up (no secrets): only the GitHub copy is made."
+            echo "- Cloudflare R2: not set up (see MAPS-SETUP.md, part B)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          EP="https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
+          # map files first, the manifest last
+          for f in greece.pmtiles greece-light.pmtiles; do
+            aws s3 cp "$f" "s3://$R2_BUCKET/maps-greece/$f" --endpoint-url "$EP" --only-show-errors
+          done
+          aws s3 cp greece-maps.json "s3://$R2_BUCKET/maps-greece/greece-maps.json" --endpoint-url "$EP" \
+            --content-type application/json --cache-control "max-age=300" --only-show-errors
+          aws s3 ls "s3://$R2_BUCKET/maps-greece/" --endpoint-url "$EP"
+          echo "- Cloudflare R2: copied to bucket $R2_BUCKET, folder maps-greece ✓" >> "$GITHUB_STEP_SUMMARY"
