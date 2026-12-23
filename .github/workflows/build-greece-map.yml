@@ -80,15 +80,89 @@ jobs:
             if [ "$s" -lt 20000000 ]; then echo "::error::$f is suspiciously small: the build failed"; exit 1; fi
           done
 
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Count the roads per region (for "what changed" in the app)
+        working-directory: work
+        run: |
+          python -m pip install --quiet osmium
+          PBF=$(ls data/sources/*.osm.pbf 2>/dev/null | head -1)
+          if [ -z "$PBF" ]; then curl -fsSL -o greece.osm.pbf https://download.geofabrik.de/europe/greece-latest.osm.pbf; PBF=greece.osm.pbf; fi
+          cat > stats.py <<'PY'
+          import json, math, sys, osmium
+          REGIONS = [
+            ("epirus", "Epirus & Pindus", (19.9, 38.9, 21.5, 40.25)),
+            ("west-macedonia", "West Macedonia", (20.9, 39.9, 22.3, 41.0)),
+            ("central-macedonia", "Central Macedonia & Halkidiki", (22.0, 39.9, 24.0, 41.4)),
+            ("thrace", "East Macedonia & Thrace", (23.6, 40.6, 26.7, 41.8)),
+            ("thessaly", "Thessaly", (21.2, 38.9, 23.4, 40.1)),
+            ("central-greece", "Central Greece & Evia", (21.3, 37.9, 24.6, 39.1)),
+            ("attica", "Attica", (22.9, 37.6, 24.2, 38.4)),
+            ("peloponnese", "Peloponnese", (21.1, 36.35, 23.5, 38.35)),
+            ("crete", "Crete", (23.45, 34.75, 26.4, 35.75)),
+          ]
+          PAVED = {"motorway","trunk","primary","secondary","tertiary","motorway_link","trunk_link","primary_link","secondary_link","tertiary_link"}
+          MINOR = {"unclassified","residential","living_street","service","road"}
+          UNPAVED_S = {"unpaved","compacted","fine_gravel","gravel","pebblestone","dirt","ground","earth","grass","sand","mud","soil","rock","stone","scree"}
+          def region(lon, lat):
+            for rid, _, (w, s, e, n) in REGIONS:
+              if w <= lon <= e and s <= lat <= n: return rid
+            return "islands"
+          def hav(a, b):
+            R = 6371000.0
+            p1, p2 = math.radians(a.lat), math.radians(b.lat)
+            dp, dl = p2 - p1, math.radians(b.lon - a.lon)
+            h = math.sin(dp/2)**2 + math.cos(p1)*math.cos(p2)*math.sin(dl/2)**2
+            return 2*R*math.asin(math.sqrt(h))
+          out = {rid: {"paved": 0.0, "unpaved": 0.0, "tracks": 0.0, "paths": 0.0, "surfaceKnown": 0.0} for rid, _, _ in REGIONS}
+          out["islands"] = dict(out["epirus"])
+          class H(osmium.SimpleHandler):
+            def way(self, w):
+              hw = w.tags.get("highway")
+              if not hw: return
+              acc = w.tags.get("motor_vehicle") or w.tags.get("access") or ""
+              if acc in ("no", "private") or hw == "construction": return
+              if hw in PAVED or hw in MINOR:
+                surf = w.tags.get("surface", "")
+                kind = "unpaved" if surf in UNPAVED_S else "paved"
+              elif hw == "track": kind = "tracks"
+              elif hw in ("path", "bridleway"): kind = "paths"
+              else: return
+              try:
+                nodes = [n.location for n in w.nodes if n.location.valid()]
+              except Exception:
+                return
+              if len(nodes) < 2: return
+              L = sum(hav(nodes[i], nodes[i+1]) for i in range(len(nodes)-1)) / 1000.0
+              r = out[region(nodes[0].lon, nodes[0].lat)]
+              r[kind] += L
+              if "surface" in w.tags: r["surfaceKnown"] += L
+          H().apply_file(sys.argv[1], locations=True, idx="flex_mem")
+          names = {rid: name for rid, name, _ in REGIONS}
+          names["islands"] = "Aegean & Ionian islands"
+          res = {rid: {"name": names[rid], **{k: round(v, 1) for k, v in d.items()}} for rid, d in out.items()}
+          json.dump(res, open("stats.json", "w"), ensure_ascii=False, indent=1)
+          print(json.dumps(res, ensure_ascii=False)[:2000])
+          PY
+          python stats.py "$PBF"
+          python -c "import osmium,sys; r=osmium.io.Reader(sys.argv[1], osmium.osm.osm_entity_bits.NOTHING); print(r.header().get('osmosis_replication_timestamp',''))" "$PBF" > osmdate.txt || true
+          cat osmdate.txt
+
       - name: Write the manifest the app reads
         working-directory: work
         run: |
           V=$(date -u +%Y-%m-%d)
           C=$(stat -c %s greece.pmtiles)
           L=$(stat -c %s greece-light.pmtiles)
+          OSMDATE=$(cat osmdate.txt 2>/dev/null | head -1)
+          STATS=$(cat stats.json 2>/dev/null || echo null)
           cat > greece-maps.json <<EOF
           {
             "version": "$V",
+            "osmDate": "$OSMDATE",
+            "stats": $STATS,
             "bounds": [19.3, 34.75, 29.7, 41.8],
             "source": "OpenStreetMap contributors (ODbL), Geofabrik extract, Planetiler OpenMapTiles",
             "files": {
